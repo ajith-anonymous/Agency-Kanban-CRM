@@ -4,7 +4,7 @@ A modern and interactive **Kanban-style CRM** to manage **Won** and **Lost** dea
 Built using React, featuring drag & drop cards, smooth animations, and confetti when deals are won 🎉
 
 ---
-Preview - https://kanban-crm-azure.vercel.app/
+Preview - https://agency-kanban-crms-d06b7c.netlify.app/
 
 ## ✨ Features
 
