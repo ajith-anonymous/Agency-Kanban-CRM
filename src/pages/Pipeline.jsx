@@ -1,192 +1,245 @@
-import React, { useState, useCallback } from 'react';
-import { DndContext, DragOverlay, closestCorners, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
-import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
-import { useDroppable } from '@dnd-kit/core';
-import { motion, AnimatePresence } from 'framer-motion';
-import { Plus, Filter, X, ChevronDown } from 'lucide-react';
-import useCRMStore, { STAGES } from '../store/useCRMStore';
-import DealCard from '../components/DealCard';
-import AddDealModal from '../components/AddDealModal';
-import toast from 'react-hot-toast';
-import confetti from 'canvas-confetti';
+import { useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import {
+  DndContext, DragOverlay, closestCorners, PointerSensor, TouchSensor, KeyboardSensor,
+  useSensor, useSensors, useDroppable,
+} from '@dnd-kit/core';
+import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinates, arrayMove } from '@dnd-kit/sortable';
+import { Plus, Filter, X, Search, Hourglass, Trophy, Rocket, ChevronsLeftRight, ThumbsDown } from 'lucide-react';
+import useCRMStore from '../store/useCRMStore';
+import { SALES_STAGES, DELIVERY_STAGES, PRIORITIES, SERVICE_TYPES } from '../lib/constants';
+import { fmtMoney, cx } from '../lib/utils';
+import { isStale, weighted } from '../lib/insights';
+import { moveDealWithEffects } from '../lib/actions';
+import DealCard, { CardBody } from '../components/DealCard';
+import { Segmented, Dot } from '../components/ui';
 
-function StageColumn({ stage, deals }) {
-  const { setNodeRef, isOver } = useDroppable({ id: stage.id });
-  const stageValue = deals.reduce((s, d) => s + (d.value || 0), 0);
-  const [addOpen, setAddOpen] = useState(false);
+const BOARDS = {
+  sales: { field: 'stage', order: 'order', stages: SALES_STAGES },
+  delivery: { field: 'projectStage', order: 'pOrder', stages: DELIVERY_STAGES },
+};
+const CLOSED_WINDOW_DAYS = 30;
 
+function Column({ stage, deals, board, highlight, ctx, onAdd, collapsed, onExpand }) {
+  const { setNodeRef } = useDroppable({ id: `col:${stage.id}`, data: { type: 'column', stage: stage.id } });
+  const total = deals.reduce((s, d) => s + (d.value || 0), 0);
+  const wtd = deals.reduce((s, d) => s + weighted(d), 0);
+  if (collapsed) {
+    return (
+      <section ref={setNodeRef} className={cx('column collapsed', highlight && 'over')} aria-label={stage.title} onClick={onExpand} title={`Show ${stage.title.toLowerCase()} deals`}>
+        <Dot color={stage.color} />
+        <span className="bold" style={{ fontSize: 13 }}>{stage.title}</span>
+        <span className="tiny muted bold">{deals.length} deals</span>
+        <span className="small bold">{fmtMoney(total, { currency: ctx.settings.currency, compact: true })}</span>
+        <span className="tiny muted" style={{ marginTop: 'auto' }}>Expand</span>
+      </section>
+    );
+  }
   return (
-    <div style={{ width: 280, flexShrink: 0, display:'flex', flexDirection:'column', maxHeight:'calc(100vh - 140px)' }}>
-      {/* Column header */}
-      <div style={{
-        padding:'12px 14px', borderRadius:'14px 14px 0 0', marginBottom:0,
-        background:'rgba(255,255,255,0.02)', border:'1px solid rgba(255,255,255,0.07)',
-        borderBottom:'none', display:'flex', alignItems:'center', justifyContent:'space-between',
-      }}>
-        <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-          <span style={{ fontSize:16 }}>{stage.emoji}</span>
-          <span style={{ fontSize:13, fontWeight:600, color:'#f1f1f5' }}>{stage.title.replace(' 🎉','')}</span>
-          <span style={{ fontSize:11, background:`${stage.color}22`, color:stage.color, padding:'2px 8px', borderRadius:99, fontWeight:700 }}>
-            {deals.length}
-          </span>
+    <section className={cx('column', highlight && 'over')} aria-label={stage.title}>
+      <div className="column-head">
+        <div className="row-between">
+          <div className="row">
+            <Dot color={stage.color} />
+            <span className="bold" style={{ fontSize: 13 }}>{stage.title}</span>
+            <span className="tiny muted bold">{deals.length}</span>
+          </div>
+          {onExpand && <button className="icon-btn sm" onClick={onExpand} aria-label="Collapse" title="Collapse"><ChevronsLeftRight size={14} /></button>}
+          {onAdd && <button className="icon-btn sm" onClick={onAdd} aria-label={`Add deal to ${stage.title}`}><Plus size={15} /></button>}
         </div>
-        <button
-          onClick={() => setAddOpen(true)}
-          style={{ background:'none', border:'none', cursor:'pointer', color:'#3d3d55', padding:4, borderRadius:6, display:'flex', transition:'color 0.15s' }}
-          onMouseEnter={e=>e.currentTarget.style.color='#818cf8'}
-          onMouseLeave={e=>e.currentTarget.style.color='#3d3d55'}
-        >
-          <Plus size={15} />
-        </button>
+        <div className="row tiny muted" style={{ marginTop: 4, gap: 6 }}>
+          <span className="bold text-2">{fmtMoney(total, { currency: ctx.settings.currency, compact: true })}</span>
+          {board === 'sales' && stage.probability > 0 && stage.probability < 100 && (
+            <span title="Weighted by win probability">· {fmtMoney(wtd, { currency: ctx.settings.currency, compact: true })} weighted ({stage.probability}%)</span>
+          )}
+        </div>
       </div>
-
-      {/* Value bar */}
-      <div style={{ padding:'6px 14px 8px', background:'rgba(255,255,255,0.015)', borderLeft:'1px solid rgba(255,255,255,0.07)', borderRight:'1px solid rgba(255,255,255,0.07)' }}>
-        <p style={{ fontSize:11, color:'#5a5a70', fontWeight:500 }}>₹{stageValue.toLocaleString('en-IN')}</p>
-      </div>
-
-      {/* Drop zone */}
-      <div
-        ref={setNodeRef}
-        style={{
-          flex:1, overflowY:'auto', padding:'8px', display:'flex', flexDirection:'column', gap:8,
-          background: isOver ? 'rgba(99,102,241,0.05)' : 'rgba(255,255,255,0.01)',
-          border:'1px solid rgba(255,255,255,0.07)',
-          borderTop:'none', borderRadius:'0 0 14px 14px',
-          transition:'background 0.2s',
-          minHeight: 120,
-        }}
-      >
-        <SortableContext items={deals.map(d=>d.id)} strategy={verticalListSortingStrategy}>
-          {deals.map((deal, index) => (
-            <DealCard key={deal.id} deal={deal} index={index} />
+      <div ref={setNodeRef} className="column-body">
+        <SortableContext items={deals.map((d) => d.id)} strategy={verticalListSortingStrategy}>
+          {deals.map((d) => (
+            <DealCard key={d.id} deal={d} board={board} onOpen={ctx.openDeal}
+              client={ctx.clientMap.get(d.clientId)} owner={ctx.teamMap.get(d.owner)}
+              tasks={ctx.tasks} events={ctx.events} settings={ctx.settings} />
           ))}
         </SortableContext>
-        {deals.length === 0 && (
-          <div style={{ flex:1, display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', padding:'24px 12px', color:'#3d3d55' }}>
-            <span style={{ fontSize:28, marginBottom:8, opacity:0.4 }}>{stage.emoji}</span>
-            <p style={{ fontSize:12, textAlign:'center' }}>Drop deals here</p>
-          </div>
-        )}
+        {!deals.length && <div className="empty tiny" style={{ flex: 1, border: '1px dashed var(--border)', borderRadius: 10 }}>Drop deals here</div>}
       </div>
+    </section>
+  );
+}
 
-      {addOpen && <AddDealModal onClose={() => setAddOpen(false)} initialStage={stage.id} />}
+/** Pipedrive-style Won / Lost drop bar that appears at the bottom while dragging. */
+function DropZone({ id, label, color, icon: Icon }) {
+  const { setNodeRef, isOver } = useDroppable({ id: `zone:${id}`, data: { type: 'column', stage: id } });
+  return (
+    <div ref={setNodeRef} className="dropzone" style={{ borderColor: color, background: isOver ? color : `${color}1f`, color: isOver ? '#fff' : color }}>
+      <Icon size={16} /> {label}
     </div>
   );
 }
 
-const OWNERS = ['', 'Meera Sharma', 'Arjun Patel', 'Ravi Kumar', 'Ananya Iyer'];
-const PRIORITIES = ['', 'urgent', 'high', 'medium', 'low'];
-const SERVICES = ['', 'Branding', 'Web Development', 'UI/UX Design', 'Marketing', 'SaaS Development', 'SEO', 'Consulting', 'Content'];
-
 export default function Pipeline() {
-  const { stages, getStageDeals, moveDeal, filters, setFilter, clearFilters } = useCRMStore();
-  const deals = useCRMStore(s => s.deals);
+  const [params, setParams] = useSearchParams();
+  const board = params.get('board') === 'delivery' ? 'delivery' : 'sales';
+  const cfg = BOARDS[board];
+  const { deals, clients, team, tasks, events, settings, openDeal, openDealForm } = useCRMStore();
   const [activeId, setActiveId] = useState(null);
+  const [overStage, setOverStage] = useState(null);
   const [showFilters, setShowFilters] = useState(false);
+  const [expanded, setExpanded] = useState({ won: false, lost: false });
+  const [f, setF] = useState({ q: '', owner: '', priority: '', service: '', staleOnly: false, allClosed: false });
 
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
+  const clientMap = useMemo(() => new Map(clients.map((c) => [c.id, c])), [clients]);
+  const teamMap = useMemo(() => new Map(team.map((m) => [m.id, m])), [team]);
+  const ctx = { clientMap, teamMap, tasks, events, settings, openDeal };
 
-  // Given any ID (stage OR deal), find the stage ID it belongs to
-  const resolveStageId = useCallback((id) => {
-    const stageIds = stages.map(s => s.id);
-    if (stageIds.includes(id)) return id; // it's already a stage ID
-    // it's a deal ID — find which stage owns it
-    const deal = deals.find(d => d.id === id);
-    return deal?.stage || null;
-  }, [stages, deals]);
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates, keyboardCodes: { start: ['Space'], cancel: ['Escape'], end: ['Space'] } }),
+  );
 
-  const handleDragStart = ({ active }) => setActiveId(active.id);
+  const visible = useMemo(() => {
+    const q = f.q.trim().toLowerCase();
+    const cutoff = Date.now() - CLOSED_WINDOW_DAYS * 86400000;
+    return deals.filter((d) => {
+      if (board === 'delivery' && d.status !== 'won') return false;
+      if (board === 'sales' && !f.allClosed && d.status !== 'open') {
+        const closedAt = new Date(d.wonAt || d.lostAt || d.stageChangedAt).getTime();
+        if (closedAt < cutoff) return false;
+      }
+      if (f.owner && d.owner !== f.owner) return false;
+      if (f.priority && d.priority !== f.priority) return false;
+      if (f.service && d.serviceType !== f.service) return false;
+      if (f.staleOnly && !isStale(d, settings.rottingDays)) return false;
+      if (q && !`${d.title} ${clientMap.get(d.clientId)?.name || ''} ${(d.tags || []).join(' ')}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [deals, board, f, settings.rottingDays, clientMap]);
 
-  const handleDragEnd = ({ active, over }) => {
-    setActiveId(null);
-    if (!over) return;
+  const columns = useMemo(() => {
+    const m = new Map(cfg.stages.map((s) => [s.id, []]));
+    for (const d of visible) m.get(d[cfg.field])?.push(d);
+    for (const arr of m.values()) arr.sort((a, b) => (a[cfg.order] ?? 0) - (b[cfg.order] ?? 0));
+    return m;
+  }, [visible, cfg]);
 
-    const fromStage = resolveStageId(active.id);
-    const toStage = resolveStageId(over.id);
-
-    if (!fromStage || !toStage || fromStage === toStage) return;
-
-    moveDeal(active.id, toStage);
-
-    if (toStage === 'won') {
-      confetti({ particleCount:150, spread:80, origin:{y:0.6}, colors:['#6366f1','#8b5cf6','#22c55e','#f59e0b','#06b6d4'] });
-      toast.success("🏆 Deal Won! Congratulations!", { duration: 4000 });
-    } else if (toStage === 'lost') {
-      toast.error("Deal marked as Lost");
-    } else {
-      toast.success(`Moved to ${stages.find(s=>s.id===toStage)?.title || toStage}`);
-    }
+  const stageOf = (id) => {
+    if (!id) return null;
+    if (String(id).startsWith('col:') || String(id).startsWith('zone:')) return String(id).split(':')[1];
+    return deals.find((d) => d.id === id)?.[cfg.field] || null;
   };
 
-  const activeFiltersCount = Object.values(filters).filter(Boolean).length;
-  const activeDeal = activeId ? deals.find(d => d.id === activeId) : null;
+  const onDragEnd = ({ active, over }) => {
+    setActiveId(null); setOverStage(null);
+    if (!over) return;
+    const from = stageOf(active.id);
+    const to = stageOf(over.id);
+    if (!to) return;
+    const overIsDeal = !/^(col|zone):/.test(String(over.id));
+    if (from === to) {
+      if (!overIsDeal || over.id === active.id) return;
+      const ids = columns.get(to).map((d) => d.id);
+      const next = arrayMove(ids, ids.indexOf(active.id), ids.indexOf(over.id));
+      const after = next[next.indexOf(active.id) + 1] || null;
+      useCRMStore.getState().moveDeal(active.id, board, to, after);
+      return;
+    }
+    moveDealWithEffects(active.id, board, to, overIsDeal ? over.id : null);
+  };
+
+  // Summary strip
+  const open = deals.filter((d) => d.status === 'open');
+  const pipeVal = open.reduce((s, d) => s + d.value, 0);
+  const wtdVal = open.reduce((s, d) => s + weighted(d), 0);
+  const staleCount = open.filter((d) => isStale(d, settings.rottingDays)).length;
+  const projects = deals.filter((d) => d.status === 'won' && d.projectStage !== 'delivered');
+  const activeFilters = [f.owner, f.priority, f.service, f.staleOnly].filter(Boolean).length;
+  const activeDeal = activeId && deals.find((d) => d.id === activeId);
+  const cur = settings.currency;
 
   return (
-    <div style={{ padding:'20px', height:'100%', display:'flex', flexDirection:'column' }}>
-      {/* Header */}
-      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16, flexShrink:0 }}>
-        <div>
-          <h1 style={{ fontSize:22, fontWeight:700, color:'#f1f1f5', letterSpacing:'-0.4px' }}>Pipeline</h1>
-          <p style={{ fontSize:13, color:'#5a5a70', marginTop:2 }}>Drag & drop deals between stages</p>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+      <div className="page" style={{ paddingBottom: 12, width: '100%', maxWidth: 'none' }}>
+        <div className="page-head" style={{ marginBottom: 12 }}>
+          <div>
+            <h1 className="page-title">{board === 'sales' ? 'Sales pipeline' : 'Delivery board'}</h1>
+            <p className="page-sub">
+              {board === 'sales'
+                ? <>{open.length} open · {fmtMoney(pipeVal, { currency: cur, compact: true })} pipeline · <b className="text-2">{fmtMoney(wtdVal, { currency: cur, compact: true })}</b> weighted forecast{staleCount > 0 && <> · <span className="down">{staleCount} idle</span></>}</>
+                : <>{projects.length} active projects · {fmtMoney(projects.reduce((s, d) => s + d.value, 0), { currency: cur, compact: true })} in delivery</>}
+            </p>
+          </div>
+          <div className="row wrap">
+            <Segmented value={board} onChange={(v) => setParams(v === 'sales' ? {} : { board: v })}
+              options={[{ value: 'sales', label: 'Sales', icon: Trophy }, { value: 'delivery', label: 'Delivery', icon: Rocket }]} />
+            <div style={{ position: 'relative' }}>
+              <Search size={14} className="muted" style={{ position: 'absolute', left: 10, top: 10 }} />
+              <input className="input" style={{ width: 190, paddingLeft: 30, height: 34 }} placeholder="Filter board…" value={f.q} onChange={(e) => setF({ ...f, q: e.target.value })} />
+            </div>
+            <button className={cx('btn btn-ghost', activeFilters && 'on')} onClick={() => setShowFilters((x) => !x)}>
+              <Filter size={14} /> Filters {activeFilters > 0 && <span className="badge" style={{ background: 'var(--accent)', color: '#fff', height: 17, padding: '0 6px' }}>{activeFilters}</span>}
+            </button>
+            {board === 'sales' && <button className="btn btn-primary" onClick={() => openDealForm()}><Plus size={15} /> Deal</button>}
+          </div>
         </div>
-        <div style={{ display:'flex', gap:10 }}>
-          <button className="btn btn-ghost" onClick={() => setShowFilters(p=>!p)} style={{ position:'relative' }}>
-            <Filter size={15} /> Filters
-            {activeFiltersCount > 0 && (
-              <span style={{ background:'#6366f1', color:'white', fontSize:10, fontWeight:700, borderRadius:'50%', width:17, height:17, display:'inline-flex', alignItems:'center', justifyContent:'center' }}>{activeFiltersCount}</span>
+
+        {showFilters && (
+          <div className="card row wrap" style={{ padding: 10, gap: 8 }}>
+            <select className="select" style={{ width: 160 }} value={f.owner} onChange={(e) => setF({ ...f, owner: e.target.value })}>
+              <option value="">All owners</option>
+              {team.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select>
+            <select className="select" style={{ width: 140 }} value={f.priority} onChange={(e) => setF({ ...f, priority: e.target.value })}>
+              <option value="">All priorities</option>
+              {PRIORITIES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+            </select>
+            <select className="select" style={{ width: 170 }} value={f.service} onChange={(e) => setF({ ...f, service: e.target.value })}>
+              <option value="">All services</option>
+              {SERVICE_TYPES.map((s) => <option key={s}>{s}</option>)}
+            </select>
+            <button className="btn btn-ghost" style={f.staleOnly ? { borderColor: 'var(--danger)', color: 'var(--danger)' } : undefined} onClick={() => setF({ ...f, staleOnly: !f.staleOnly })}>
+              <Hourglass size={14} /> Idle ≥ {settings.rottingDays}d
+            </button>
+            {board === 'sales' && (
+              <label className="row small text-2" style={{ cursor: 'pointer' }}>
+                <input type="checkbox" checked={f.allClosed} onChange={(e) => setF({ ...f, allClosed: e.target.checked })} />
+                Show all closed deals (default: last {CLOSED_WINDOW_DAYS} days)
+              </label>
             )}
-          </button>
-        </div>
+            {(activeFilters > 0 || f.q) && <button className="btn btn-ghost" onClick={() => setF({ q: '', owner: '', priority: '', service: '', staleOnly: false, allClosed: f.allClosed })}><X size={14} /> Clear</button>}
+          </div>
+        )}
       </div>
 
-      {/* Filter bar */}
-      <AnimatePresence>
-        {showFilters && (
-          <motion.div
-            initial={{ height:0, opacity:0 }}
-            animate={{ height:'auto', opacity:1 }}
-            exit={{ height:0, opacity:0 }}
-            style={{ overflow:'hidden', marginBottom:14, flexShrink:0 }}
-          >
-            <div style={{ display:'flex', gap:10, padding:'14px', background:'rgba(255,255,255,0.02)', border:'1px solid rgba(255,255,255,0.07)', borderRadius:14, flexWrap:'wrap', alignItems:'center' }}>
-              <select className="input" style={{ width:160, height:36, fontSize:13 }} value={filters.owner} onChange={e=>setFilter('owner',e.target.value)}>
-                <option value="">All Owners</option>
-                {OWNERS.filter(Boolean).map(o=><option key={o}>{o}</option>)}
-              </select>
-              <select className="input" style={{ width:140, height:36, fontSize:13 }} value={filters.priority} onChange={e=>setFilter('priority',e.target.value)}>
-                <option value="">All Priorities</option>
-                {PRIORITIES.filter(Boolean).map(p=><option key={p} style={{textTransform:'capitalize'}}>{p}</option>)}
-              </select>
-              <select className="input" style={{ width:180, height:36, fontSize:13 }} value={filters.serviceType} onChange={e=>setFilter('serviceType',e.target.value)}>
-                <option value="">All Services</option>
-                {SERVICES.filter(Boolean).map(s=><option key={s}>{s}</option>)}
-              </select>
-              {activeFiltersCount > 0 && (
-                <button className="btn btn-ghost" style={{ fontSize:13, color:'#f87171' }} onClick={clearFilters}><X size={14} /> Clear</button>
-              )}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Board */}
-      <div style={{ flex:1, overflowX:'auto', overflowY:'hidden' }}>
-        <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
-          <div style={{ display:'flex', gap:14, alignItems:'flex-start', padding:'4px 2px 20px', minWidth:'max-content', height:'100%' }}>
-            {stages.map(stage => (
-              <StageColumn key={stage.id} stage={stage} deals={getStageDeals(stage.id)} />
+      <div style={{ flex: 1, overflowX: 'auto', overflowY: 'hidden', minHeight: 0 }}>
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCorners}
+          onDragStart={({ active }) => setActiveId(active.id)}
+          onDragOver={({ over }) => setOverStage(stageOf(over?.id))}
+          onDragEnd={onDragEnd}
+          onDragCancel={() => { setActiveId(null); setOverStage(null); }}
+        >
+          <div className="board">
+            {cfg.stages.map((s) => (
+              <Column key={s.id} stage={s} deals={columns.get(s.id)} board={board} ctx={ctx}
+                collapsed={board === 'sales' && (s.id === 'won' || s.id === 'lost') && !expanded[s.id]}
+                onExpand={board === 'sales' && (s.id === 'won' || s.id === 'lost') ? () => setExpanded((e) => ({ ...e, [s.id]: !e[s.id] })) : null}
+                highlight={activeId && overStage === s.id && stageOf(activeId) !== s.id}
+                onAdd={board === 'sales' && s.id !== 'lost' ? () => openDealForm({ stage: s.id }) : null} />
             ))}
           </div>
-
-          <DragOverlay>
+          {activeId && board === 'sales' && (
+            <div className="dropbar">
+              <DropZone id="won" label="Drop to mark Won" color="#22c55e" icon={Trophy} />
+              <DropZone id="lost" label="Drop to mark Lost" color="#ef4444" icon={ThumbsDown} />
+            </div>
+          )}
+          <DragOverlay dropAnimation={{ duration: 180 }}>
             {activeDeal && (
-              <div style={{ opacity:0.95, transform:'rotate(2deg)', boxShadow:'0 24px 60px rgba(0,0,0,0.6)' }}>
-                <div style={{ background:'#1c1c28', border:'1px solid rgba(99,102,241,0.4)', borderRadius:14, padding:'14px', minWidth:260, pointerEvents:'none' }}>
-                  <p style={{ fontSize:13, fontWeight:700, color:'#f1f1f5', marginBottom:4 }}>{activeDeal.title}</p>
-                  <p style={{ fontSize:11, color:'#5a5a70', marginBottom:8 }}>{activeDeal.client}</p>
-                  <p style={{ fontSize:17, fontWeight:800, color:'#818cf8' }}>₹{(activeDeal.value||0).toLocaleString('en-IN')}</p>
-                </div>
+              <div style={{ width: 268 }}>
+                <CardBody deal={activeDeal} board={board} overlay client={clientMap.get(activeDeal.clientId)} owner={teamMap.get(activeDeal.owner)} tasks={tasks} events={events} settings={settings} />
               </div>
             )}
           </DragOverlay>
